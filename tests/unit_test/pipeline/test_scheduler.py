@@ -5417,6 +5417,49 @@ def test_pending_stream_requests_are_bounded(monkeypatch, caplog) -> None:
     assert "evicted 2 pending stream request(s)" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "completion_order",
+    [
+        pytest.param(("stream", "a", "b", "c"), id="done-before-eviction"),
+        pytest.param(("a", "b", "c", "stream"), id="done-after-eviction"),
+    ],
+)
+def test_pending_stream_eviction_preserves_deferred_input(
+    monkeypatch: pytest.MonkeyPatch,
+    completion_order: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(omni_scheduler_module, "_PENDING_STREAM_REQUEST_LIMIT", 3)
+    monkeypatch.setattr(omni_scheduler_module, "_PENDING_STREAM_REQUEST_RETAINED", 2)
+    scheduler = object.__new__(OmniScheduler)
+    init_sync_request_build_state(scheduler)
+    init_terminal_output_state(scheduler)
+    scheduler.running_batch = scheduler.cur_batch = scheduler.last_batch = None
+    scheduler.waiting_queue = []
+    scheduler.aborted_request_ids = set()
+    scheduler.dirty_deferred_request_ids = set()
+    scheduler.outbox = Queue()
+    scheduler.is_request_build_ready = (
+        lambda payload, *, pending_stream_done: pending_stream_done
+    )
+    scheduler.complete_without_generation = lambda payload, unit: payload
+
+    payload = new_stage_payload("stream")
+    scheduler.on_stream_chunk("stream", "first")
+    scheduler.process_input_requests([payload])
+    assert "stream" in scheduler.deferred_request_payloads
+
+    scheduler.on_stream_chunk("stream", "last")
+    for request_id in completion_order:
+        scheduler.on_stream_done(request_id)
+
+    assert len(scheduler.pending_stream_ingress) <= 3
+    scheduler.process_ready_requests([])
+    assert payload.prefetched_chunks == ["first", "last"]
+    assert payload.prefetched_stream_done
+    assert scheduler.outbox.get_nowait().data is payload
+    assert "stream" not in scheduler.deferred_request_payloads
+
+
 def test_completed_request_tombstones_evict_oldest(monkeypatch) -> None:
     monkeypatch.setattr(omni_scheduler_module, "_COMPLETED_REQUEST_ID_LIMIT", 3)
     scheduler = object.__new__(OmniScheduler)

@@ -298,6 +298,14 @@ class PendingStreamIngress:
         self.chunks: list[StreamItem] = []
         self.done = False
 
+    def transfer_to_payload(self, payload: StagePayload) -> None:
+        if payload.prefetched_chunks:
+            payload.prefetched_chunks = [*payload.prefetched_chunks, *self.chunks]
+        else:
+            payload.prefetched_chunks = self.chunks
+        self.chunks = []
+        payload.prefetched_stream_done = payload.prefetched_stream_done or self.done
+
 
 def compact_decode_input_history(data: ARRequestData) -> None:
     """A decode input row is a view of the batch snapshot it was written in,
@@ -1913,23 +1921,11 @@ class OmniScheduler(Generic[RequestDataT]):
             else:
                 pass
             ingress = self.pending_stream_ingress.get(req_id)
-            buffered_chunks: list[StreamItem] = []
-            if ingress is not None and ingress.chunks:
-                # Move chunks onto the payload; the entry (and its done flag)
-                # stays until the built request consumes it, so a deferred
-                # recheck re-derives prefetched_stream_done from the same spot.
-                buffered_chunks = ingress.chunks
-                ingress.chunks = []
+            if ingress is not None:
+                ingress.transfer_to_payload(payload)
             else:
                 pass
-            existing_chunks = list(payload.prefetched_chunks)
-            if existing_chunks:
-                existing_chunks.extend(buffered_chunks)
-                payload.prefetched_chunks = existing_chunks
-            else:
-                payload.prefetched_chunks = buffered_chunks
-            pending_stream_done = ingress.done if ingress is not None else False
-            payload.prefetched_stream_done = pending_stream_done
+            pending_stream_done = payload.prefetched_stream_done
             session_unit = self.active_session_unit(req_id)
             if not self.is_request_build_ready(
                 payload,
@@ -6592,7 +6588,13 @@ class OmniScheduler(Generic[RequestDataT]):
         # admitted.
         evict_count = len(pending) - _PENDING_STREAM_REQUEST_RETAINED + 1
         for stale_request_id in list(islice(pending, evict_count)):
-            del pending[stale_request_id]
+            ingress = pending.pop(stale_request_id)
+            payload = self.deferred_request_payloads.get(stale_request_id)
+            if payload is not None:
+                # note (Beta-Zheng): A deferred stream may never receive another chunk or completion to wake it.
+                ingress.transfer_to_payload(payload)
+            else:
+                pass
         logger.warning(
             "OmniScheduler evicted %d pending stream request(s) after reaching "
             "the %d-request limit",
