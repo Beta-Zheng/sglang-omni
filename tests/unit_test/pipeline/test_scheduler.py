@@ -5613,6 +5613,60 @@ def test_pending_stream_admission_skew_does_not_change_tp_eviction(
         assert scheduler.outbox.empty()
 
 
+@pytest.mark.parametrize("first_event", ["stream_chunk", "stream_done"])
+def test_evicted_orphan_rejects_late_payload_once(
+    monkeypatch: pytest.MonkeyPatch, first_event: str
+) -> None:
+    monkeypatch.setattr(omni_scheduler_module, "_PENDING_STREAM_REQUEST_LIMIT", 1)
+    monkeypatch.setattr(omni_scheduler_module, "_PENDING_STREAM_REQUEST_RETAINED", 1)
+    scheduler = tp_rank_scheduler(0, 1, "empty")
+    scheduler.aborted_build_futures = {}
+    scheduler.aborted_completion_futures = {}
+    scheduler.is_request_build_ready = (
+        lambda payload, *, pending_stream_done: pending_stream_done
+    )
+    scheduler.complete_without_generation = lambda payload, unit: payload
+    scheduler.inbox.put(IncomingMessage("lost", first_event, "prefix"))
+    scheduler.inbox.put(IncomingMessage("other", "stream_done"))
+    scheduler.process_ready_requests(scheduler.recv_requests())
+    assert scheduler.outbox.empty()
+
+    scheduler.inbox.put(
+        IncomingMessage("lost", "new_request", new_stage_payload("lost"))
+    )
+    scheduler.inbox.put(IncomingMessage("lost", "stream_done"))
+    scheduler.process_ready_requests(scheduler.recv_requests())
+    error = scheduler.outbox.get_nowait()
+    assert error.request_id == "lost"
+    assert isinstance(error.data, QueueFullError)
+    assert "lost" in scheduler.aborted_request_ids
+    assert not scheduler.evicted_stream_ids
+
+    scheduler.inbox.put(IncomingMessage("lost", "stream_chunk", "late"))
+    scheduler.inbox.put(IncomingMessage("lost", "stream_done"))
+    scheduler.process_ready_requests(scheduler.recv_requests())
+    assert scheduler.outbox.empty()
+    assert list(scheduler.pending_stream_ingress) == ["other"]
+
+
+def test_evicted_orphan_markers_are_bounded_and_drop_on_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(omni_scheduler_module, "_PENDING_STREAM_REQUEST_LIMIT", 1)
+    monkeypatch.setattr(omni_scheduler_module, "_PENDING_STREAM_REQUEST_RETAINED", 1)
+    scheduler = tp_rank_scheduler(0, 1, "empty")
+    scheduler.aborted_build_futures = {}
+    scheduler.aborted_completion_futures = {}
+    for request_id in ("old", "lost", "other"):
+        scheduler.on_stream_done(request_id)
+    scheduler.on_stream_chunk("lost", "late")
+    assert list(scheduler.pending_stream_ingress) == ["other"]
+    assert list(scheduler.evicted_stream_ids) == ["lost"]
+    scheduler.abort("lost")
+    assert not scheduler.evicted_stream_ids
+    assert scheduler.outbox.empty()
+
+
 def test_completed_request_tombstones_evict_oldest(monkeypatch) -> None:
     monkeypatch.setattr(omni_scheduler_module, "_COMPLETED_REQUEST_ID_LIMIT", 3)
     scheduler = object.__new__(OmniScheduler)

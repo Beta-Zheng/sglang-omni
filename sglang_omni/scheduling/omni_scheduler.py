@@ -529,6 +529,7 @@ class OmniScheduler(Generic[RequestDataT]):
     model_runner: ModelRunner[RequestDataT] | None = None
     session_bridge: ARSessionBridge | None = None
     receiving_messages: list[IncomingMessage] | None = None
+    evicted_stream_ids: dict[str, None] | None = None
     building_stream_ingress: dict[str, PendingStreamIngress] | None = None
     scheduler_thread_id: int | None = None
     stop_requested: bool = False
@@ -1682,6 +1683,7 @@ class OmniScheduler(Generic[RequestDataT]):
                 or self.reserved_request_build_ids
                 or self.pause_state.paused
                 or request_id in self.pending_stream_ingress
+                or (self.evicted_stream_ids and request_id in self.evicted_stream_ids)
                 or self.pending_build_count() >= self.request_build_max_pending
                 or self.waiting_queue_is_full()
             ):
@@ -1898,6 +1900,14 @@ class OmniScheduler(Generic[RequestDataT]):
         ordinary_payloads: list[StagePayload] = []
         submitted_build = False
         for payload in recv_reqs:
+            if (
+                self.evicted_stream_ids
+                and payload.request_id in self.evicted_stream_ids
+            ):
+                self.reject_queue_full(payload)
+                continue
+            else:
+                pass
             try:
                 should_schedule = self.route_session_input(payload)
             except (ValueError, QueueFullError) as exc:
@@ -4512,7 +4522,10 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
         ingress = self.reserve_pending_stream_request(request_id)
-        ingress.chunks.append(chunk)
+        if ingress is None:
+            return
+        else:
+            ingress.chunks.append(chunk)
         if (
             request_id in self.deferred_request_payloads
             and self.should_recheck_deferred_request_on_stream_chunk(request_id, chunk)
@@ -4533,7 +4546,10 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
         ingress = self.reserve_pending_stream_request(request_id)
-        ingress.done = True
+        if ingress is None:
+            return
+        else:
+            ingress.done = True
         if request_id in self.deferred_request_payloads:
             self.dirty_deferred_request_ids.add(request_id)
         else:
@@ -4855,6 +4871,10 @@ class OmniScheduler(Generic[RequestDataT]):
         self.attach_aborted_future_callbacks(running_aborted_builds)
         if not running_abort:
             self.run_abort_callback(request_id)
+        else:
+            pass
+        if self.evicted_stream_ids:
+            self.evicted_stream_ids.pop(request_id, None)
         else:
             pass
         self.pending_stream_ingress.pop(request_id, None)
@@ -6589,11 +6609,19 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
         self.completed_request_ids[request_id] = None
+        if self.evicted_stream_ids:
+            self.evicted_stream_ids.pop(request_id, None)
+        else:
+            pass
         self.pending_stream_ingress.pop(request_id, None)
 
-    def reserve_pending_stream_request(self, request_id: str) -> PendingStreamIngress:
+    def reserve_pending_stream_request(
+        self, request_id: str
+    ) -> PendingStreamIngress | None:
         pending = self.pending_stream_ingress
-        if request_id in pending:
+        if self.evicted_stream_ids and request_id in self.evicted_stream_ids:
+            return None
+        elif request_id in pending:
             return pending[request_id]
         elif (
             request_id in self.pending_request_builds
@@ -6637,7 +6665,14 @@ class OmniScheduler(Generic[RequestDataT]):
             if payload is not None:
                 ingress.transfer_to_payload(payload)
             else:
-                pass
+                # note (Beta-Zheng): A payload arriving in a later inbox drain must not run with truncated input.
+                if self.evicted_stream_ids is None:
+                    self.evicted_stream_ids = {}
+                elif len(self.evicted_stream_ids) >= _PENDING_STREAM_REQUEST_LIMIT:
+                    del self.evicted_stream_ids[next(iter(self.evicted_stream_ids))]
+                else:
+                    pass
+                self.evicted_stream_ids[stale_request_id] = None
         logger.warning(
             f"OmniScheduler evicted {evict_count} pending stream request(s) after reaching the {_PENDING_STREAM_REQUEST_LIMIT}-request limit"
         )
